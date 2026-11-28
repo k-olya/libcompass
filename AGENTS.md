@@ -253,6 +253,16 @@
   and disconnected charts, rather than its discarded underlying surface. Reuse
   native UVs from retained-region tessellation and refine against source equations;
   discarded tool extensions must not cause false branching or tangency errors.
+  Screen extended planar charts against finite retained faces before discovering
+  intersections. Refine trim containment against the original curves rather than
+  classifying small regions against coarse chords. Share sampled trim events
+  between retained charts, including periodic seams; repeated near-identical
+  chart lifts of one event must not become overlapping polygon edges. Keep
+  regular periodic boolean-analysis charts bounded to half periods where the
+  extra seam clears intersections and poles, without adding physical seams.
+  Reuse per-operation intersection indices and validated result meshes at their
+  resolution; synchronize region boundary requests before tessellating once.
+  Preserve untouched surface and boundary identities where no trim is needed.
   Tessellate retained regions with a curvature-aware parameter metric: preserve
   long triangles along straight surface directions instead of refining them to
   match curved directions. Intersection discovery stations are sampling checks,

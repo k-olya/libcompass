@@ -183,7 +183,7 @@ test('drafted rectangular pockets in annular walls retain exact surfaces and sew
         assert.equal(mesh.contains([0, -5.5, 3.5]), true, 'The opposite wall must stay intact');
         assert.equal(mesh.contains([0.85, 5.2, 3.5]), angle === -45, 'The pocket must follow the drafted wall');
         for (const [source, radius] of [[walls.surfaces[2], 6], [walls.surfaces[3], 5]]) {
-          const wall = cut.surfaces.find(surface => surface instanceof SurfaceRegion && surface.surface === source);
+          const wall = cut.surfaces.find(surface => surface === source || surface instanceof SurfaceRegion && surface.surface === source);
           assert.ok(wall, 'Cylinders must retain their original mathematical evaluators');
           close(Math.hypot(...wall.at(0.37, 0.43).position.slice(0, 2)), radius, 1e-10);
         }

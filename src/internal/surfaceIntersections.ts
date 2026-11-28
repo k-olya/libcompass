@@ -10,6 +10,7 @@ import { TRIANGULATION_RESOLUTION } from '../triangulation.js';
 type Seed = { point: ReadonlyVec3; uv: number[] };
 type Bounds = { min: number[]; max: number[] };
 type Tree = Bounds & { triangles?: PatchTriangle[]; left?: Tree; right?: Tree };
+const trees = new WeakMap<ParametricPatch, Tree>();
 const subtract = (a: ReadonlyVec3, b: ReadonlyVec3) => vec3.subtract([0, 0, 0], a, b);
 const overlap = (a: Bounds, b: Bounds, tolerance: number) => a.min.every((x, i) => x <= b.max[i] + tolerance && a.max[i] + tolerance >= b.min[i]);
 function tree(triangles: PatchTriangle[]): Tree {
@@ -161,7 +162,12 @@ export function surfaceIntersections(a: ParametricPatch, b: ParametricPatch, tol
     } else if (first.left) { visit(first.left, second); visit(first.right!, second); }
     else { visit(first, second.left!); visit(first, second.right!); }
   };
-  visit(tree([...a.triangles]), tree([...b.triangles]));
+  const indexed = (patch: ParametricPatch): Tree => {
+    let index = trees.get(patch);
+    if (!index) { index = tree([...patch.triangles]); trees.set(patch, index); }
+    return index;
+  };
+  visit(indexed(a), indexed(b));
   const nodes: (Seed & { edges: Set<number>; id: number })[] = [], buckets = new Map<string, typeof nodes>();
   const node = (seed: Seed) => {
     const cell = Array.from(seed.point, x => Math.floor(x / tolerance));

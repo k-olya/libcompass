@@ -17,6 +17,7 @@ import { trimSpatialSurface } from './trimSpatialSurface.js';
 import { validateSweepMesh } from './validateSweepMesh.js';
 import { generalBoolean } from './generalBoolean.js';
 import { unifyUnion } from './unifyUnion.js';
+import { retainSolidMesh, solidMesh } from './solidMesh.js';
 
 const distance = (plane: Plane, point: ReadonlyVec3) => vec3.dot(vec3.subtract([0, 0, 0], point, plane.origin), plane.normal);
 
@@ -64,7 +65,16 @@ function intersectionRails(surface: SpatialSurface, plane: Plane, tolerance: num
 
 export function booleanSolid(solid: Solid, tool: Solid, operation: 'intersect' | 'difference' | 'union'): Solid {
   if (!(solid instanceof Solid) || !(tool instanceof Solid)) throw new TypeError('Boolean operands must be Solid instances');
-  const result = (surfaces: readonly Surface[]) => new Solid({ surfaces }).add(solid.children);
+  const result = (surfaces: readonly Surface[], positions?: Float32Array) => {
+    const output = new Solid({ surfaces }).add(solid.children);
+    if (positions) retainSolidMesh(output, positions);
+    return output;
+  };
+  const combined = (a: BooleanMesh, b: BooleanMesh): Float32Array => {
+    const positions = new Float32Array(a.positions.length + b.positions.length);
+    positions.set(a.positions); positions.set(b.positions, a.positions.length);
+    return positions;
+  };
   const meshes = new Map<Surface, BooleanMesh>();
   const mesh = (surface: Surface) => {
     let analysis = meshes.get(surface);
@@ -72,40 +82,60 @@ export function booleanSolid(solid: Solid, tool: Solid, operation: 'intersect' |
     return analysis;
   };
   const validate = (operand: Solid): BooleanMesh => {
-    for (const boundary of operand.boundaries) if (operand.surfaces.filter(surface => surface.boundaries.includes(boundary)).length !== 2) {
+    const incidence = new Map<SpatialBoundary, number>();
+    for (const surface of operand.surfaces) for (const boundary of new Set(surface.boundaries)) incidence.set(boundary, (incidence.get(boundary) ?? 0) + 1);
+    for (const count of incidence.values()) if (count !== 2) {
       throw new RangeError('Boolean requires shared closed manifold input topology');
     }
-    const positions = Surface.triangulateAll(operand.surfaces);
-    if (positions.length) validateSweepMesh(positions);
+    const retained = solidMesh(operand), positions = retained ?? Surface.triangulateAll(operand.surfaces);
+    if (!retained && positions.length) validateSweepMesh(positions);
     return new BooleanMesh(positions);
   };
   const a = validate(solid), b = solid === tool ? a : validate(tool);
-  if (solid === tool) return result(operation === 'difference' ? [] : solid.surfaces);
-  if (!a.triangles.length || !b.triangles.length) return result(operation === 'union' ? [...solid.surfaces, ...tool.surfaces] : operation === 'difference' ? solid.surfaces : []);
+  if (solid === tool) return result(operation === 'difference' ? [] : solid.surfaces, operation === 'difference' ? new Float32Array() : a.positions);
+  if (!a.triangles.length || !b.triangles.length) return result(operation === 'union' ? [...solid.surfaces, ...tool.surfaces] : operation === 'difference' ? solid.surfaces : [],
+    operation === 'union' ? combined(a, b) : operation === 'difference' ? a.positions : new Float32Array());
   const scale = Math.max(1, ...a.bounds.max.map((x, i) => x - a.bounds.min[i]), ...b.bounds.max.map((x, i) => x - b.bounds.min[i]));
   const tolerance = scale * 1e-8;
   // Regularized booleans discard zero-volume face/edge/point contact.
   if (operation === 'union'
     ? a.bounds.min.some((x, i) => x > b.bounds.max[i] + tolerance || a.bounds.max[i] < b.bounds.min[i] - tolerance)
     : a.bounds.min.some((x, i) => x >= b.bounds.max[i] - tolerance || a.bounds.max[i] <= b.bounds.min[i] + tolerance)) {
-    if (operation === 'union') return result([...solid.surfaces, ...tool.surfaces]);
-    return result(operation === 'difference' ? solid.surfaces : []);
+    if (operation === 'union') return result([...solid.surfaces, ...tool.surfaces], combined(a, b));
+    return result(operation === 'difference' ? solid.surfaces : [], operation === 'difference' ? a.positions : new Float32Array());
   }
   const sameMesh = a.triangles.length === b.triangles.length && (() => {
     const key = (analysis: BooleanMesh) => analysis.triangles.map(triangle => triangle.points.map(point => Array.from(point).join(',')).sort().join('|')).sort().join(';');
     return key(a) === key(b);
   })();
-  if (sameMesh) return result(operation === 'difference' ? [] : solid.surfaces);
+  if (sameMesh) return result(operation === 'difference' ? [] : solid.surfaces, operation === 'difference' ? new Float32Array() : a.positions);
+  // Overlapping boxes do not imply interacting shells (for example a radial
+  // array of separate cutters). Check containment per surface, so enclosed
+  // components and cavities still go through ordinary boolean classification.
+  const hasInside = (operand: Solid, other: BooleanMesh): boolean => operand.surfaces.some(surface => {
+    const point = surface.vertices[0]?.position ?? mesh(surface).triangles[0]?.points[0];
+    return point !== undefined && other.contains(point);
+  });
+  if (!a.intersects(b, tolerance) && !hasInside(solid, b) && !hasInside(tool, a)) {
+    return operation === 'union' ? result([...solid.surfaces, ...tool.surfaces], combined(a, b))
+      : operation === 'difference' ? result(solid.surfaces, a.positions) : result([], new Float32Array());
+  }
   const finish = (surfaces: Surface[]): Solid => {
     if (operation === 'union') surfaces = unifyUnion(surfaces, tolerance);
-    for (const boundary of new Set(surfaces.flatMap(surface => surface.boundaries))) if (surfaces.filter(surface => surface.boundaries.includes(boundary)).length !== 2) {
+    const incidence = new Map<SpatialBoundary, number>();
+    for (const surface of surfaces) for (const boundary of new Set(surface.boundaries)) incidence.set(boundary, (incidence.get(boundary) ?? 0) + 1);
+    for (const count of incidence.values()) if (count !== 2) {
       throw new RangeError('Boolean could not sew shared closed manifold boundaries');
     }
+    const output = result(surfaces);
     if (surfaces.length) {
-      try { validateSweepMesh(Surface.triangulateAll(surfaces)); }
+      try {
+        const positions = Surface.triangulateAll(surfaces);
+        validateSweepMesh(positions); retainSolidMesh(output, positions);
+      }
       catch (cause) { throw new RangeError(`Boolean result validation failed: ${cause instanceof Error ? cause.message.replaceAll('Sweep', 'Solid') : cause}`, { cause }); }
     }
-    return result(surfaces);
+    return output;
   };
   const general = () => finish(generalBoolean(solid, tool, operation, a, b, tolerance));
   let separatingPlanes: Plane[] | undefined;
@@ -120,7 +150,20 @@ export function booleanSolid(solid: Solid, tool: Solid, operation: 'intersect' |
     // only on its boundary. Open curved contact there does not partition its area.
     return separatingPlanes.some(plane => Math.abs(vec3.dot(plane.normal, face.plane.normal)) < 1 - 1e-10);
   };
-  if ([...solid.surfaces, ...tool.surfaces].some(surface => surface instanceof SurfaceRegion)) return general();
+  const disconnected = (operand: Solid): boolean => {
+    const owners = new Map<SpatialBoundary, Surface[]>();
+    for (const surface of operand.surfaces) for (const boundary of surface.boundaries) owners.set(boundary, [...owners.get(boundary) ?? [], surface]);
+    const pending = operand.surfaces.slice(0, 1), reached = new Set<Surface>();
+    while (pending.length) {
+      const surface = pending.pop()!;
+      if (reached.has(surface)) continue;
+      reached.add(surface);
+      for (const boundary of surface.boundaries) for (const next of owners.get(boundary)!) if (!reached.has(next)) pending.push(next);
+    }
+    return reached.size !== operand.surfaces.length;
+  };
+  if ([...solid.surfaces, ...tool.surfaces].some(surface => surface instanceof SurfaceRegion)
+    || ([...solid.surfaces, ...tool.surfaces].some(surface => surface instanceof SpatialSurface) && (disconnected(solid) || disconnected(tool)))) return general();
   for (const first of solid.surfaces) if (operation !== 'union' && first instanceof SpatialSurface) for (const second of tool.surfaces) {
     if (second instanceof SpatialSurface && mesh(first).intersects(mesh(second), tolerance)) {
       return general();

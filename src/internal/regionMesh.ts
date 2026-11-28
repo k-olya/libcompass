@@ -18,6 +18,34 @@ function chordDistance(point: ReadonlyVec3, start: ReadonlyVec3, end: ReadonlyVe
 export function regionMesh(region: SurfaceRegion, context: Tessellation,
   onTriangle?: (vertices: readonly { uv: Point; point: Vertex }[]) => void): Float32Array {
   const output: number[] = [];
+  // Adjacent retained charts share trim events, including internal chart seams.
+  // Independent root lifts can differ by a few ulps. Share their sampled world
+  // vertex even when one chart reaches the event through a different curve.
+  const corners = new Map<string, { uv: Point; point: Vertex }[]>();
+  const normalize = (uv: Point): Point => ({
+    x: region.periodicU && Math.abs(uv.x - Math.round(uv.x)) < 1e-8 ? 0 : uv.x,
+    y: region.periodicV && Math.abs(uv.y - Math.round(uv.y)) < 1e-8 ? 0 : uv.y,
+  });
+  const shared = (uv: Point): Vertex | undefined => {
+    const p = normalize(uv), x = Math.floor(p.x / 1e-8), y = Math.floor(p.y / 1e-8);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      const found = corners.get(`${x + i},${y + j}`)?.find(other => Math.hypot(other.uv.x - p.x, other.uv.y - p.y) < 1e-8);
+      if (found) return found.point;
+    }
+  };
+  const trims = region.regions.flatMap(chart => [chart.outer, ...(chart.holes ?? [])].flat());
+  for (const trim of trims) context.request(trim.boundary, [trim.start ?? 0, trim.end ?? 1]);
+  // Prefer physical boundary coordinates, which neighboring surfaces also use.
+  for (const trim of [...trims].sort((a, b) => Number(a.physical === false) - Number(b.physical === false))) {
+    const parameters = context.parameters(trim.boundary), vertices = context.vertices(trim.boundary);
+    for (const t of [trim.start ?? 0, trim.end ?? 1]) {
+      const uv = normalize(trim.at(t));
+      if (shared(uv)) continue;
+      const index = parameters.reduce((best, value, i) => Math.abs(value - t) < Math.abs(parameters[best] - t) ? i : best, 0);
+      const key = `${Math.floor(uv.x / 1e-8)},${Math.floor(uv.y / 1e-8)}`;
+      corners.set(key, [...corners.get(key) ?? [], { uv, point: vertices[index] }]);
+    }
+  }
   for (const chart of region.regions) {
     const uses = [chart.outer, ...(chart.holes ?? [])];
     for (const loop of uses) for (const trim of loop) context.request(trim.boundary, [trim.start ?? 0, trim.end ?? 1]);
@@ -35,12 +63,18 @@ export function regionMesh(region: SurfaceRegion, context: Tessellation,
       // Chart seams and physical trims meet at the same mathematical point.
       // Use the shared physical sample at that corner, including across seams;
       // reevaluation can differ by roundoff (for example cos(PI / 2) versus 0).
-      return segments.flatMap(({ trim, entries }, i) => {
+      const entries = segments.flatMap(({ trim, entries }, i) => {
         const previous = segments[(i + segments.length - 1) % segments.length];
         if (trim.physical === false && (previous.trim.physical !== false || previous.seam) && entries.length) entries[0].point = previous.entries.at(-1)!.point;
-        const retained = entries.slice(0, -1);
-        points.push(...retained); return retained.map(entry => entry.uv);
+        return entries.slice(0, -1).map(entry => ({ uv: entry.uv, point: shared(entry.uv) ?? entry.point }));
       });
+      // A finer sampler can revisit a sewn trim endpoint within chart roundoff.
+      // It is one topological station, not a tiny overlapping polygon edge.
+      const same = (a: typeof entries[number], b: typeof entries[number]) => a.point === b.point
+        && Math.hypot(a.uv.x - b.uv.x, a.uv.y - b.uv.y) < 1e-8;
+      const distinct = entries.filter((entry, i) => !i || !same(entry, entries[i - 1]));
+      if (distinct.length > 1 && same(distinct[0], distinct.at(-1)!)) distinct.pop();
+      points.push(...distinct); return distinct.map(entry => entry.uv);
     };
     const polygons = uses.map(polygon);
     let triangles: number[];
@@ -127,6 +161,7 @@ export function regionMesh(region: SurfaceRegion, context: Tessellation,
       triangles = next;
     }
     if (!converged) throw new RangeError('Trimmed surface tessellation did not converge');
+    for (const entry of points) entry.point = shared(entry.uv) ?? entry.point;
     for (let i = 0; i < triangles.length; i += 3) {
       const ids = triangles.slice(i, i + 3), [a, b, c] = ids.map(id => points[id].uv);
       if (((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0) !== region.reversed) [ids[1], ids[2]] = [ids[2], ids[1]];

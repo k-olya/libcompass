@@ -41,7 +41,6 @@ export class SurfaceRegion extends Surface {
   readonly surface: SpatialSurface;
   readonly regions: readonly SurfaceRegionChart[];
   readonly reversed: boolean;
-  private prepared?: Float32Array;
 
   /**
    * Retain exact parameter trims and explicitly shared physical boundary loops.
@@ -72,8 +71,12 @@ export class SurfaceRegion extends Surface {
     })), boundaryLoops: this.boundaryLoops.map(loop => loop.map(map)), reversed: this.reversed !== reflected });
   }
 
-  protected override prepare(context: Tessellation): void { this.prepared = regionMesh(this, context); }
-  protected override mesh(context: Tessellation): Float32Array { return this.prepared ?? regionMesh(this, context); }
+  protected override prepare(context: Tessellation): void {
+    for (const chart of this.regions) for (const loop of [chart.outer, ...(chart.holes ?? [])]) for (const trim of loop) {
+      context.request(trim.boundary, [trim.start ?? 0, trim.end ?? 1]);
+    }
+  }
+  protected override mesh(context: Tessellation): Float32Array { return regionMesh(this, context); }
 }
 
 /**

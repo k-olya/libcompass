@@ -14,6 +14,7 @@ import { Tessellation } from './Tessellation.js';
 
 export type PatchPath = SurfaceTrim & { physical: boolean };
 export type PatchTriangle = { uv: Point[]; points: ReadonlyVec3[]; min: number[]; max: number[] };
+type TrimSegment = { path: PatchPath; a: number; b: number; p: Point; q: Point };
 const wrap = (t: number) => (t % 1 + 1) % 1;
 
 /** A chart used for analysis, with the original evaluator and physical trims. */
@@ -25,6 +26,7 @@ export class ParametricPatch {
   readonly reversed: boolean;
   private readonly planeAt?: (uv: Point) => Vertex;
   private readonly planeProject?: (point: ReadonlyVec3) => Point;
+  private readonly trimCharts: TrimSegment[][] = [];
   constructor(readonly source: Surface, extent: readonly ReadonlyVec3[] = []) {
     if (source instanceof Face) {
       const project = (point: ReadonlyVec3): Point => {
@@ -63,6 +65,19 @@ export class ParametricPatch {
         if (boundary) this.paths.push({ boundary, at, physical: true });
       }
     } else throw new RangeError('Boolean requires a planar face or a regular parametric surface');
+    // Keep the original parameter brackets for exact trim classification. A
+    // polygon chord can put a probe on the wrong side of a small curved hole.
+    const charts = source instanceof Face ? [this.paths] : source instanceof SurfaceRegion
+      ? source.regions.map(chart => [chart.outer, ...(chart.holes ?? [])].flat().map(trim => ({ ...trim, physical: trim.physical !== false }))) : [];
+    for (const paths of charts) {
+      const segments: TrimSegment[] = [];
+      for (const path of paths) {
+        const start = path.start ?? 0, end = path.end ?? 1;
+        const values = [...new Set([start, ...parameterizedSamples(path.boundary).map(({ t }) => t).filter(t => t > start && t < end), end])].sort((a, b) => a - b);
+        for (let i = 1; i < values.length; i++) segments.push({ path, a: values[i - 1], b: values[i], p: path.at(values[i - 1]), q: path.at(values[i]) });
+      }
+      this.trimCharts.push(segments);
+    }
     // Rectangle seams close charts, but never become physical solid edges.
     const seams = new Map<string, SpatialCurve>();
     for (const [axis, value] of [['x', 0], ['x', 1], ['y', 0], ['y', 1]] as const) {
@@ -106,6 +121,26 @@ export class ParametricPatch {
       this.surface.periodicV ? wrap(uv.y) : Math.max(0, Math.min(1, uv.y)));
   }
   contains(uv: Point): boolean { return this.polygons.some(([outer, ...holes]) => containsPoint(outer, uv) && !holes.some(hole => containsPoint(hole, uv))); }
+  /** Refine ray crossings on source trims; charts combine by union, holes by parity. */
+  containsExact(uv: Point): boolean {
+    if (!this.trimCharts.length) return this.contains(uv);
+    return this.trimCharts.some(segments => {
+      let inside = false;
+      for (const { path, a, b, p, q } of segments) {
+        if ((p.y > uv.y) === (q.y > uv.y)) continue;
+        let low = a, high = b;
+        let t = a + (b - a) * (uv.y - p.y) / (q.y - p.y), crossing = path.at(t);
+        for (let i = 0; i < 40; i++) {
+          if (Math.abs(crossing.y - uv.y) < 1e-12) break;
+          if ((crossing.y > uv.y) === (p.y > uv.y)) low = t;
+          else high = t;
+          t = (low + high) / 2; crossing = path.at(t);
+        }
+        if (crossing.x > uv.x) inside = !inside;
+      }
+      return inside;
+    });
+  }
   derivatives(uv: Point): ReadonlyVec3[] {
     return (['x', 'y'] as const).map((axis, i) => {
       const periodic = i ? this.surface.periodicV : this.surface.periodicU;

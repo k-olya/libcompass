@@ -10,7 +10,7 @@ import { SpatialSurface } from '../SpatialSurface.js';
 import type { Surface } from '../Surface.js';
 import type { Vertex } from '../Vertex.js';
 import type { Solid } from '../Solid.js';
-import type { BooleanMesh } from './booleanMesh.js';
+import { BooleanMesh } from './booleanMesh.js';
 import { parameterizedSamples, sampleParameter } from './curveSamples.js';
 import { curveParameter } from './curveTrimming.js';
 import { ParametricPatch, type PatchPath } from './parametricPatch.js';
@@ -38,6 +38,7 @@ function intervals(arcs: readonly ArrangementArc[]): Map<SpatialBoundary, Interv
 
 /** General B-rep partitioning. Meshes discover/classify; retained curves and surfaces remain evaluators. */
 export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect' | 'difference' | 'union', a: BooleanMesh, b: BooleanMesh, tolerance: number): Surface[] {
+  const originalBoundaries = new Set([...solid.boundaries, ...tool.boundaries]);
   const sourceBounds = [...solid.surfaces, ...tool.surfaces].flatMap(source => {
     const surface = source instanceof SurfaceRegion ? source.surface : source;
     if (!(surface instanceof SpatialSurface)) return [];
@@ -65,7 +66,20 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
       return patch.project(boundary.at(t).position, initial);
     } };
   };
+  const finiteMeshes = new Map<ParametricPatch, BooleanMesh>();
+  const finiteMesh = (patch: ParametricPatch): BooleanMesh => {
+    let mesh = finiteMeshes.get(patch);
+    if (!mesh) {
+      const positions = patch.source instanceof Face ? patch.source.triangulate()
+        : new Float32Array(patch.triangles.flatMap(triangle => triangle.points.flatMap(point => Array.from(point))));
+      mesh = new BooleanMesh(positions); finiteMeshes.set(patch, mesh);
+    }
+    return mesh;
+  };
   for (const first of left) for (const second of right) {
+    // Extended planar charts aid root refinement, but their discarded extensions
+    // must never cut an unrelated face (or introduce seams on an untouched wall).
+    if (!finiteMesh(first).intersects(finiteMesh(second), tolerance)) continue;
     if (first.source instanceof Face && second.source instanceof Face && Math.abs(vec3.dot(first.source.plane.normal, second.source.plane.normal)) > 1 - 1e-10) {
       if (Math.abs(vec3.dot(vec3.subtract([0, 0, 0], first.source.plane.origin, second.source.plane.origin), first.source.plane.normal)) <= tolerance) {
         for (const [target, source] of [[first, second], [second, first]]) for (const boundary of source.source.boundaries) addPath(target, projected(target, boundary));
@@ -85,12 +99,27 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
       }
     }
   }
+  // A regular periodic support can use two shorter charts without opening its
+  // holes. Keep new intersections and singular poles clear of the extra seam.
+  for (const patch of [...left, ...right]) if (patch.source instanceof SpatialSurface && !patch.surface.poles.length) {
+    for (const [axis, periodic] of [['x', patch.surface.periodicU], ['y', patch.surface.periodicV]] as const) {
+      if (!periodic) continue;
+      const crosses = paths.get(patch)!.some(path => {
+        const values = parameterizedSamples(path.boundary).map(({ t }) => path.at(t)[axis]);
+        return Math.ceil(Math.min(...values) - 0.5 - 1e-8) <= Math.floor(Math.max(...values) - 0.5 + 1e-8);
+      });
+      if (crosses) continue;
+      const at = (t: number): Point => axis === 'x' ? { x: 0.5, y: t } : { x: t, y: 0.5 };
+      const boundary = new SpatialCurve({ at: t => ({ position: patch.at(at(t)).position }) });
+      patch.paths.push({ boundary, at, physical: false });
+    }
+  }
   const retained: { patch: ParametricPatch; regions: ArrangementRegion[]; intervals: Map<SpatialBoundary, Interval[]>; reverse: boolean }[] = [];
   const junctions: { boundary: SpatialBoundary; t: number }[] = [];
   const coincidentNormal = (patch: ParametricPatch, point: ReadonlyVec3, normal: ReadonlyVec3): ReadonlyVec3 | undefined => {
     if (patch.source instanceof Face && (Math.abs(vec3.dot(patch.source.plane.normal, normal)) < 1 - 1e-9 || Math.abs(vec3.dot(vec3.subtract([0, 0, 0], point, patch.source.plane.origin), patch.source.plane.normal)) > tolerance)) return;
     const uv = patch.project(point);
-    if (!patch.contains(uv) || vec3.distance(patch.at(uv).position, point) > tolerance) return;
+    if (!patch.containsExact(uv) || vec3.distance(patch.at(uv).position, point) > tolerance) return;
     const [du, dv] = patch.derivatives(uv), other = vec3.normalize([0, 0, 0], vec3.cross([0, 0, 0], du, dv));
     if (patch.reversed) vec3.negate(other, other);
     if (Math.abs(vec3.dot(other, normal)) > 1 - 1e-9) return other;
@@ -98,7 +127,7 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
   for (const [patches, analysis, isLeft] of [[left, b, true], [right, a, false]] as const) for (const patch of patches) {
     const arrangement = patchArrangement(patch, paths.get(patch)!);
     const selected = new Set(arrangement.regions.filter(region => {
-      if (!patch.contains(region.probe)) return false;
+      if (!patch.containsExact(region.probe)) return false;
       const point = patch.at(region.probe).position, [du, dv] = patch.derivatives(region.probe), normal = vec3.normalize([0, 0, 0], vec3.cross([0, 0, 0], du, dv));
       if (patch.reversed) vec3.negate(normal, normal);
       const coincident = (isLeft ? right : left).map(candidate => coincidentNormal(candidate, point, normal)).find(normal => normal !== undefined);
@@ -147,7 +176,8 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
           return samples;
         }
       }
-      let boundary: SpatialBoundary = curve instanceof Edge ? new Edge({ start: first, end: last }) : new Trim({ at: t => t === 0 ? first : t === 1 ? last : curve.at(start + (end - start) * t), start: first, end: last });
+      let boundary: SpatialBoundary = originalBoundaries.has(curve) && start === 0 && end === 1 && first === curve.start && last === curve.end ? curve
+        : curve instanceof Edge ? new Edge({ start: first, end: last }) : new Trim({ at: t => t === 0 ? first : t === 1 ? last : curve.at(start + (end - start) * t), start: first, end: last });
       let parameter = (t: number) => start + (end - start) * t;
       let local = (t: number) => Math.max(0, Math.min(1, (t - start) / (end - start)));
       const existing = canonical.find(other => ((other.start === first && other.end === last) || (other.start === last && other.end === first))
@@ -172,6 +202,7 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
   }
   return retained.flatMap<Surface>(({ patch, regions, intervals: ranges, reverse }) => {
     const boundaries = [...new Set([...ranges].flatMap(([curve, ranges]) => (pieces.get(curve) ?? []).filter(piece => ranges.some(range => piece.start >= range.start - 1e-8 && piece.end <= range.end + 1e-8)).map(piece => piece.boundary)))];
+    if (!reverse && boundaries.length === patch.source.boundaries.length && boundaries.every(boundary => patch.source.boundaries.includes(boundary))) return [patch.source];
     if (patch.source instanceof Face) {
       const frame = patch.source.plane;
       const plane = reverse ? new Plane({ a: frame.origin, b: vec3.add([0, 0, 0], frame.origin, frame.xAxis), c: vec3.subtract([0, 0, 0], frame.origin, frame.yAxis) }) : frame;

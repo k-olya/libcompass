@@ -36,7 +36,7 @@ function intersects(a: Triangle, b: Triangle, tolerance: number): boolean {
 export class BooleanMesh {
   readonly triangles: Triangle[];
   readonly bounds: Tree;
-  constructor(positions: Float32Array) {
+  constructor(readonly positions: Float32Array) {
     this.triangles = [];
     for (let i = 0; i < positions.length; i += 9) {
       const points = [0, 3, 6].map(j => Array.from(positions.subarray(i + j, i + j + 3)) as [number, number, number]);
@@ -48,6 +48,7 @@ export class BooleanMesh {
 
   /** Generalized winding number supports disconnected shells and enclosed cavities. */
   contains(point: ReadonlyVec3): boolean {
+    if (this.bounds.min.some((min, i) => point[i] < min || point[i] > this.bounds.max[i])) return false;
     let windingRAD = 0;
     for (const triangle of this.triangles) {
       const [a, b, c] = triangle.points.map(p => sub(p, point));

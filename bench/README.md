@@ -1,5 +1,10 @@
 # Geometry benchmarks
 
+Run `node bench/drawer.mjs` after building for the complete drawer regression,
+with rounded and sharp rectangular cutter arrays at resolution 0.0128. It times
+each modeling step and final triangulation separately. An optional resolution
+argument is accepted, for example `node bench/drawer.mjs 0.025`.
+
 Run `npm run bench:booleans` for the circular wall and drafted cutter array
 regression (8, 24 and 30 cutters, at resolution 0.0128). It times cutter union,
 difference, and first rendering separately. Failures appear in the table rather

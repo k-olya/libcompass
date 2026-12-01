@@ -62,14 +62,48 @@ export class SurfaceIntersection extends SpatialCurve {
   constructor(a: ParametricPatch, b: ParametricPatch, stations: number[][], closed: boolean, tolerance: number) {
     const periodic = [a.surface.periodicU, a.surface.periodicV, b.surface.periodicU, b.surface.periodicV];
     for (let i = 1; i < stations.length; i++) for (let k = 0; k < 4; k++) if (periodic[k]) stations[i][k] += Math.round(stations[i - 1][k] - stations[i][k]);
-    const refine = (seed: number[]): number[] => {
+    const refine = (seed: number[], predictor?: { point: ReadonlyVec3; direction: ReadonlyVec3 }): number[] => {
       const q = [...seed];
       const fixed = q.map((x, k) => !periodic[k] && (Math.abs(x) < 1e-9 || Math.abs(x - 1) < 1e-9));
-      for (let step = 0; step < 30; step++) {
+      // Domain-edge stations already constrain the curve's travel. Their
+      // redundant equations use the constrained minimum-norm solve below.
+      if (fixed.some(Boolean)) predictor = undefined;
+      for (let iteration = 0; iteration < 80; iteration++) {
         const x = { x: q[0], y: q[1] }, y = { x: q[2], y: q[3] };
         const residual = subtract(b.at(y).position, a.at(x).position);
-        if (vec3.length(residual) <= tolerance * 0.0001) return q;
-        const columns = [...a.derivatives(x), ...b.derivatives(y).map(d => vec3.negate([0, 0, 0], d))].map((d, k) => fixed[k] ? [0, 0, 0] as ReadonlyVec3 : d);
+        const travel = predictor ? vec3.dot(subtract(predictor.point, a.at(x).position), predictor.direction) : 0;
+        if (vec3.length(residual) <= tolerance * 0.0001 && Math.abs(travel) <= tolerance * 0.0001) return q;
+        const columns = [...a.derivatives(x), ...b.derivatives(y).map(d => vec3.negate([0, 0, 0], d))].map((d, k) => {
+          if (fixed[k]) return [0, 0, 0] as ReadonlyVec3;
+          if (!vec3.length(d)) return d;
+          // A smooth piecewise chart may change parameter speed at a join.
+          // Use a local speed estimate while retaining the source's exact
+          // differential direction; a broad chord can straddle that join.
+          const patch = k < 2 ? a : b, axis = k % 2 ? 'y' : 'x', uv = k < 2 ? x : y;
+          const low = periodic[k] ? q[k] - 1e-7 : Math.max(0, q[k] - 1e-7);
+          const high = periodic[k] ? q[k] + 1e-7 : Math.min(1, q[k] + 1e-7);
+          const speed = vec3.distance(patch.at({ ...uv, [axis]: low }).position, patch.at({ ...uv, [axis]: high }).position) / (high - low);
+          return vec3.scale([0, 0, 0], d, speed / vec3.length(d));
+        });
+        if (predictor) {
+          // Correct in the plane perpendicular to the geometric predictor.
+          // An unconstrained closest-UV solve drifts along the intersection on
+          // nonuniform charts, turning straight cuts into densely sampled runs.
+          const row = columns.map((d, k) => k < 2 ? vec3.dot(d, predictor.direction) : 0);
+          const pivot = Math.abs(row[0]) > Math.abs(row[1]) ? 0 : 1;
+          const ids = [0, 1, 2, 3].filter(k => k !== pivot);
+          if (Math.abs(row[pivot]) > 1e-14) {
+            const reduced = ids.map(k => vec3.scaleAndAdd([0, 0, 0], columns[k], columns[pivot], -row[k] / row[pivot]));
+            const rhs = vec3.scaleAndAdd([0, 0, 0], residual, columns[pivot], -travel / row[pivot]);
+            const delta = solve3(reduced[0], reduced[1], reduced[2], rhs);
+            const step = [0, 0, 0, 0];
+            ids.forEach((k, i) => { step[k] = delta[i]; });
+            step[pivot] = (travel - row.reduce((sum, value, k) => sum + value * step[k], 0)) / row[pivot];
+            const fraction = Math.min(1, 0.1 / Math.max(...step.map(Math.abs)));
+            for (let k = 0; k < 4; k++) q[k] = periodic[k] ? q[k] + step[k] * fraction : Math.max(0, Math.min(1, q[k] + step[k] * fraction));
+            continue;
+          }
+        }
         // Minimum-norm correction in the normal space of the intersection.
         const gram = [0, 1, 2].map(i => [0, 1, 2].map(j => columns.reduce((sum, d) => sum + d[i] * d[j], 0)) as [number, number, number]);
         // At a domain edge, one residual equation can already be identically
@@ -90,7 +124,7 @@ export class SurfaceIntersection extends SpatialCurve {
       }
       throw new RangeError('Surface intersection refinement did not converge');
     };
-    stations = stations.map(refine);
+    stations = stations.map(seed => refine(seed));
     // At a pole, one chart coordinate is arbitrary. Use the limiting value
     // from this branch rather than the discovery triangle's arbitrary longitude.
     for (const index of [0, stations.length - 1]) {
@@ -117,21 +151,33 @@ export class SurfaceIntersection extends SpatialCurve {
         let low = 0, high = stationParameters.length - 1;
         while (low + 1 < high) { const middle = (low + high) >> 1; if (stationParameters[middle] <= t) low = middle; else high = middle; }
         const i = low, fraction = (t - stationParameters[i]) / (stationParameters[i + 1] - stationParameters[i]);
-        q = refine(stations[i].map((x, k) => x + (stations[i + 1][k] - x) * fraction)); cached.set(t, q);
+        const first = a.at({ x: stations[i][0], y: stations[i][1] }).position;
+        const last = a.at({ x: stations[i + 1][0], y: stations[i + 1][1] }).position;
+        q = refine(stations[i].map((x, k) => x + (stations[i + 1][k] - x) * fraction),
+          t === 0 || t === 1 ? undefined : { point: vec3.lerp([0, 0, 0], first, last, fraction), direction: vec3.normalize([0, 0, 0], subtract(last, first)) }); cached.set(t, q);
       }
       return q;
     };
-    const at = (t: number): Vertex => { const q = parameters(t); return a.at({ x: q[0], y: q[1] }); };
+    const points = new Map<number, Vertex>();
+    const at = (t: number): Vertex => {
+      let point = points.get(t);
+      if (!point) { const q = parameters(t); point = a.at({ x: q[0], y: q[1] }); points.set(t, point); }
+      return point;
+    };
     const first = at(0);
     super({ at: t => closed && t === 1 ? first : at(t), start: first, end: closed ? first : at(1) });
     this.parameters = parameters;
     this.stations = stationParameters;
   }
   private readonly stations: readonly number[];
+  private readonly samples = new Map<number, Vertex[]>();
   override sample(options: { resolution?: number } = {}): Vertex[] {
+    const resolution = options.resolution ?? TRIANGULATION_RESOLUTION;
+    const cached = this.samples.get(resolution);
+    if (cached) return [...cached];
     const samples = super.sample(options);
     const values = samples.map((point, i) => sampleParameter(this, point, i, samples.length)!);
-    const result = [0], resolution = options.resolution ?? TRIANGULATION_RESOLUTION;
+    const result = [0];
     const refine = (start: number, end: number, depth: number): void => {
       const a = this.at(start).position, b = this.at(end).position;
       let worst = (start + end) / 2, deviation = 0;
@@ -146,7 +192,9 @@ export class SurfaceIntersection extends SpatialCurve {
       refine(start, worst, depth + 1); refine(worst, end, depth + 1);
     };
     for (let i = 1; i < values.length; i++) refine(values[i - 1], values[i], 0);
-    return result.map(t => this.at(t));
+    const points = result.map(t => this.at(t));
+    this.samples.set(resolution, points);
+    return [...points];
   }
 }
 

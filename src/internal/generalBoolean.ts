@@ -18,6 +18,7 @@ import { patchArrangement, type ArrangementArc, type ArrangementRegion } from '.
 import { surfaceIntersections } from './surfaceIntersections.js';
 import { assembleFaces } from './trimFace.js';
 import { assembleBoundaryLoops } from './boundaryLoops.js';
+import { TRIANGULATION_RESOLUTION } from '../triangulation.js';
 
 type Interval = { start: number; end: number };
 type Piece = Interval & { boundary: SpatialBoundary; parameter: (t: number) => number; local: (t: number) => number };
@@ -161,7 +162,11 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
       const start = sorted[i - 1], end = sorted[i];
       const first = weld(start < 1e-10 ? curve.start : curve.at(start)), last = weld(end > 1 - 1e-10 ? curve.end : curve.at(end));
       class Trim extends SpatialCurve {
+        private readonly samples = new Map<number, Vertex[]>();
         override sample(options: { resolution?: number } = {}): Vertex[] {
+          const resolution = options.resolution ?? TRIANGULATION_RESOLUTION;
+          const cached = this.samples.get(resolution);
+          if (cached) return [...cached];
           const own = super.sample(options).map((point, i, points) => sampleParameter(this, point, i, points.length)!);
           const source = [...parameterizedSamples(curve, options).map(({ t }) => t), ...(requested.get(curve) ?? [])].map(t => (t - start) / (end - start)).filter(t => t > 1e-10 && t < 1 - 1e-10);
           const values = [...own, ...source].sort((a, b) => a - b).filter((t, i, all) => !i || t - all[i - 1] > 1e-10);
@@ -173,7 +178,8 @@ export function generalBoolean(solid: Solid, tool: Solid, operation: 'intersect'
             if (vec3.distance(point.position, samples.at(-1)!.position) > tolerance && vec3.distance(point.position, this.end.position) > tolerance) samples.push(point);
           }
           samples.push(this.end);
-          return samples;
+          this.samples.set(resolution, samples);
+          return [...samples];
         }
       }
       let boundary: SpatialBoundary = originalBoundaries.has(curve) && start === 0 && end === 1 && first === curve.start && last === curve.end ? curve

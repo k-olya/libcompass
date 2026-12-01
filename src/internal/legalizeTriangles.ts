@@ -23,7 +23,7 @@ export function legalizeTriangles(triangles: number[], samples: readonly { uv: P
     for (let index = 0; index < triangles.length; index += 3) {
       if (occupied.has(index)) continue;
       for (let k = 0; k < 3; k++) {
-        const [a, b, c] = [0, 1, 2].map(j => triangles[index + (k + j) % 3]), key = [a, b].sort((a, b) => a - b).join(',');
+        const [a, b, c] = [0, 1, 2].map(j => triangles[index + (k + j) % 3]), key = edgeKey(a, b);
         const other = edges.get(key);
         if (!other) { edges.set(key, { index, a, b, c }); continue; }
         if (occupied.has(other.index)) continue;
@@ -33,7 +33,11 @@ export function legalizeTriangles(triangles: number[], samples: readonly { uv: P
         if (cross(uc, ud, ua) * cross(uc, ud, ub) >= 0) continue;
         const folded = cross(ua, ub, uc) * cross(ua, ub, ud) > 0;
         const x = [pa, pb, pc].map(p => ({ x: p.x - pd.x, y: p.y - pd.y }));
-        const determinant = x.reduce((sum, p, i) => sum + (p.x ** 2 + p.y ** 2) * (x[(i + 1) % 3].x * x[(i + 2) % 3].y - x[(i + 1) % 3].y * x[(i + 2) % 3].x), 0);
+        const terms = x.map((p, i) => (p.x ** 2 + p.y ** 2) * (x[(i + 1) % 3].x * x[(i + 2) % 3].y - x[(i + 1) % 3].y * x[(i + 2) % 3].x));
+        const determinant = terms.reduce((sum, term) => sum + term, 0);
+        // Cocircular diagonals are equally good. A fixed absolute epsilon
+        // lets large-coordinate roundoff flip them back and forth every pass.
+        const uncertainty = Math.max(1e-18, terms.reduce((sum, term) => sum + Math.abs(term), 0) * Number.EPSILON * 64);
         // Retain long, thin facets in the curvature metric. A world-aspect
         // guard traps narrow UV ribbons as overlapping Float32 facets.
         let repairsSliver = folded;
@@ -49,7 +53,7 @@ export function legalizeTriangles(triangles: number[], samples: readonly { uv: P
           repairsSliver ||= before === 0 && after > 0;
           if (before > 0 && after === 0) continue;
         }
-        if (!repairsSliver && determinant * Math.sign(cross(pa, pb, pc)) <= 1e-18) continue;
+        if (!repairsSliver && determinant * Math.sign(cross(pa, pb, pc)) <= uncertainty) continue;
         const oriented = (ids: number[]) => cross(...ids.map(id => samples[id].uv) as [Point, Point, Point]) > 0 ? ids : [ids[0], ids[2], ids[1]];
         triangles.splice(index, 3, ...oriented([c, d, a])); triangles.splice(other.index, 3, ...oriented([d, c, b]));
         diagonals.delete(edgeKey(a, b)); diagonals.add(edgeKey(c, d));

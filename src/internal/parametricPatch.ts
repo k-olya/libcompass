@@ -71,10 +71,23 @@ export class ParametricPatch {
       ? source.regions.map(chart => [chart.outer, ...(chart.holes ?? [])].flat().map(trim => ({ ...trim, physical: trim.physical !== false }))) : [];
     for (const paths of charts) {
       const segments: TrimSegment[] = [];
+      // A ray through a sewn trim vertex must see the same UV on both incident
+      // arcs. Independent equation refinements can otherwise leave an ulp-sized
+      // gap and invert the winding of an entire chart, including distant holes.
+      const endpoints = new Map<string, Point[]>();
+      const endpoint = (point: Point): Point => {
+        const x = Math.floor(point.x / 1e-8), y = Math.floor(point.y / 1e-8);
+        for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+          const known = endpoints.get(`${x + i},${y + j}`)?.find(p => Math.hypot(p.x - point.x, p.y - point.y) < 1e-8);
+          if (known) return known;
+        }
+        const key = `${x},${y}`;
+        endpoints.set(key, [...endpoints.get(key) ?? [], point]); return point;
+      };
       for (const path of paths) {
         const start = path.start ?? 0, end = path.end ?? 1;
         const values = [...new Set([start, ...parameterizedSamples(path.boundary).map(({ t }) => t).filter(t => t > start && t < end), end])].sort((a, b) => a - b);
-        for (let i = 1; i < values.length; i++) segments.push({ path, a: values[i - 1], b: values[i], p: path.at(values[i - 1]), q: path.at(values[i]) });
+        for (let i = 1; i < values.length; i++) segments.push({ path, a: values[i - 1], b: values[i], p: endpoint(path.at(values[i - 1])), q: endpoint(path.at(values[i])) });
       }
       this.trimCharts.push(segments);
     }
@@ -142,11 +155,11 @@ export class ParametricPatch {
     });
   }
   derivatives(uv: Point): ReadonlyVec3[] {
-    return (['x', 'y'] as const).map((axis, i) => {
-      const periodic = i ? this.surface.periodicV : this.surface.periodicU;
-      const a = periodic ? uv[axis] - 1e-5 : Math.max(0, uv[axis] - 1e-5), b = periodic ? uv[axis] + 1e-5 : Math.min(1, uv[axis] + 1e-5);
-      return vec3.scale([0, 0, 0], vec3.subtract([0, 0, 0], this.at({ ...uv, [axis]: b }).position, this.at({ ...uv, [axis]: a }).position), 1 / (b - a));
-    });
+    // Retain exact differential directions supplied by the source. Finite
+    // differences across a smooth piecewise join can invent a normal component.
+    const { du, dv } = this.surface.derivatives(this.surface.periodicU ? wrap(uv.x) : Math.max(0, Math.min(1, uv.x)),
+      this.surface.periodicV ? wrap(uv.y) : Math.max(0, Math.min(1, uv.y)));
+    return [du, dv];
   }
   project(point: ReadonlyVec3, initial?: Point): Point {
     if (this.planeProject) return this.planeProject(point);
